@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "122941004118",
+    "project_id": "notepad-747e7",
+    "storage_bucket": "notepad-747e7.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:122941004118:android:d10ba9b445fcb4ffe75ef7",
+        "android_client_info": {
+          "package_name": "com.dailynotes.reminder"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAK3wykqYrKIKWXP6A45oum8VsOHc2Xp3c"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

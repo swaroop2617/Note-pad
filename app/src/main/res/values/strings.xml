@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Daily Notes</string>
+    <string name="notes_subtitle">Personal tasks &amp; reminders</string>
+    <string name="add_note_hint">Add a quick note or reminder...</string>
+    <string name="add_button">Add</string>
+    <string name="setup_title">Sync Setup</string>
+    <string name="setup_subtitle">Link two devices once to enable background sync.</string>
+    <string name="create_code_btn">Generate Sync Code</string>
+    <string name="join_code_hint">Enter 6-character code</string>
+    <string name="join_code_btn">Link Device</string>
+</resources>
