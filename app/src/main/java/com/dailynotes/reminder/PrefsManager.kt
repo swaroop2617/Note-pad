@@ -8,7 +8,9 @@ import java.util.UUID
 data class NoteItem(
     val id: String,
     val text: String,
-    var done: Boolean
+    var done: Boolean,
+    val createdBy: String = "",
+    val createdAt: Long = 0L
 )
 
 class PrefsManager(context: Context) {

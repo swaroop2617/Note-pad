@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.CountDownTimer
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
@@ -13,26 +14,39 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.dailynotes.reminder.databinding.ActivityMainBinding
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.Query
 import com.google.firebase.messaging.FirebaseMessaging
 import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
+
+    private enum class NoteFilter { ALL, PENDING, COMPLETED }
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: PrefsManager
     private val db by lazy { FirebaseFirestore.getInstance() }
 
     private var pairListener: ListenerRegistration? = null
+    private var notesListener: ListenerRegistration? = null
+    private var cooldownTimer: CountDownTimer? = null
+    private var isAppVisible = false
+    private var seededInitialDefaults = false
+    private var currentFilter = NoteFilter.ALL
+
     private lateinit var notesAdapter: NotesAdapter
-    private val notesList = mutableListOf<NoteItem>()
+    private val allNotes = mutableListOf<NoteItem>()
+    private val displayedNotes = mutableListOf<NoteItem>()
 
     companion object {
-        // Prevent accidental double-triggers if user reopens within 30 seconds
-        private const val PING_COOLDOWN_MS = 30_000L
+        // Prevent accidental double-triggers if user reopens within 20 seconds
+        private const val PING_COOLDOWN_MS = 20_000L
 
         // Live Vercel endpoint for silent background pings
         private const val VERCEL_PING_URL = "https://notepad-vercel-backend.vercel.app/api/ping"
@@ -60,9 +74,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        isAppVisible = true
+        if (prefs.isPaired) {
+            markPartnerNotesAsSeen()
+            startCooldownCountdownIfNeeded()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isAppVisible = false
+        cooldownTimer?.cancel()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         pairListener?.remove()
+        notesListener?.remove()
+        cooldownTimer?.cancel()
     }
 
     // -------------------------------------------------------------------------
@@ -175,31 +206,65 @@ class MainActivity : AppCompatActivity() {
     }
 
     // -------------------------------------------------------------------------
-    // 2. DISGUISED DAILY NOTES UI (ALL LAUNCHES AFTER PAIRING)
+    // 2. DISGUISED DAILY NOTES UI (REAL-TIME SHARED CHECKLIST + AUTO-SEEN)
     // -------------------------------------------------------------------------
 
     private fun showDisguisedNotesUi() {
         binding.setupContainer.visibility = View.GONE
         binding.notesContainer.visibility = View.VISIBLE
 
-        notesList.clear()
-        notesList.addAll(prefs.loadNotes())
+        val dateFormat = SimpleDateFormat("EEEE, MMM d", Locale.getDefault())
+        binding.tvDateSubtitle.text = "${dateFormat.format(Date())} • Personal planner"
 
-        notesAdapter = NotesAdapter(notesList) {
-            prefs.saveNotes(notesList)
-        }
+        notesAdapter = NotesAdapter(
+            items = displayedNotes,
+            onToggle = { item, isChecked ->
+                val pairId = prefs.pairId ?: return@NotesAdapter
+                allNotes.find { it.id == item.id }?.done = isChecked
+                updateProgressUi()
+                db.collection("pairs").document(pairId)
+                    .collection("notes").document(item.id)
+                    .update("done", isChecked)
+            },
+            onDelete = { item ->
+                val pairId = prefs.pairId ?: return@NotesAdapter
+                allNotes.removeAll { it.id == item.id }
+                updateProgressUi()
+                db.collection("pairs").document(pairId)
+                    .collection("notes").document(item.id)
+                    .delete()
+            }
+        )
 
         binding.rvNotes.layoutManager = LinearLayoutManager(this)
         binding.rvNotes.adapter = notesAdapter
 
+        binding.chipGroupFilter.setOnCheckedStateChangeListener { _, checkedIds ->
+            currentFilter = when (checkedIds.firstOrNull()) {
+                R.id.chipActive -> NoteFilter.PENDING
+                R.id.chipDone -> NoteFilter.COMPLETED
+                else -> NoteFilter.ALL
+            }
+            applyFilterAndRefresh()
+        }
+
         binding.btnAddNote.setOnClickListener {
             val text = binding.etNewNote.text.toString().trim()
+            val pairId = prefs.pairId ?: return@setOnClickListener
             if (text.isNotEmpty()) {
-                notesList.add(0, NoteItem(UUID.randomUUID().toString(), text, false))
-                notesAdapter.notifyItemInserted(0)
-                binding.rvNotes.scrollToPosition(0)
+                val noteId = UUID.randomUUID().toString()
+                val now = System.currentTimeMillis()
+                val noteData = hashMapOf(
+                    "id" to noteId,
+                    "text" to text,
+                    "done" to false,
+                    "createdBy" to prefs.getOrCreateDeviceId(),
+                    "createdAt" to now
+                )
                 binding.etNewNote.text.clear()
-                prefs.saveNotes(notesList)
+                db.collection("pairs").document(pairId)
+                    .collection("notes").document(noteId)
+                    .set(noteData)
             }
         }
 
@@ -207,6 +272,102 @@ class MainActivity : AppCompatActivity() {
         binding.tvAppHeader.setOnLongClickListener {
             showHiddenDiagnosticsDialog()
             true
+        }
+
+        prefs.pairId?.let { startNotesRealtimeSync(it) }
+    }
+
+    private fun applyFilterAndRefresh() {
+        displayedNotes.clear()
+        val filtered = when (currentFilter) {
+            NoteFilter.ALL -> allNotes
+            NoteFilter.PENDING -> allNotes.filter { !it.done }
+            NoteFilter.COMPLETED -> allNotes.filter { it.done }
+        }
+        displayedNotes.addAll(filtered)
+        notesAdapter.notifyDataSetChanged()
+        updateProgressUi()
+    }
+
+    private fun updateProgressUi() {
+        val total = allNotes.size
+        val doneCount = allNotes.count { it.done }
+        binding.tvProgressBadge.text = "$doneCount/$total done"
+        val percent = if (total == 0) 0 else (doneCount * 100) / total
+        binding.progressDaily.setProgress(percent, true)
+    }
+
+    private fun startNotesRealtimeSync(pairId: String) {
+        notesListener?.remove()
+        notesListener = db.collection("pairs").document(pairId)
+            .collection("notes")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .addSnapshotListener { snapshots, _ ->
+                if (snapshots == null) return@addSnapshotListener
+
+                if (snapshots.isEmpty && !seededInitialDefaults) {
+                    seededInitialDefaults = true
+                    seedDefaultNotes(pairId)
+                    return@addSnapshotListener
+                }
+
+                allNotes.clear()
+                for (doc in snapshots.documents) {
+                    allNotes.add(
+                        NoteItem(
+                            id = doc.getString("id") ?: doc.id,
+                            text = doc.getString("text") ?: "",
+                            done = doc.getBoolean("done") ?: false,
+                            createdBy = doc.getString("createdBy") ?: "",
+                            createdAt = doc.getLong("createdAt") ?: 0L
+                        )
+                    )
+                }
+                applyFilterAndRefresh()
+
+                if (isAppVisible) {
+                    markPartnerNotesAsSeen()
+                }
+            }
+    }
+
+    private fun seedDefaultNotes(pairId: String) {
+        val defaults = listOf(
+            Triple("Review today's study notes", false, 1L),
+            Triple("Drink 2L water", true, 2L),
+            Triple("Buy extra pens & sticky notes", false, 3L),
+            Triple("Clean desk before evening", false, 4L)
+        )
+        val notesRef = db.collection("pairs").document(pairId).collection("notes")
+        defaults.forEach { (text, done, ts) ->
+            val id = UUID.randomUUID().toString()
+            notesRef.document(id).set(
+                hashMapOf(
+                    "id" to id,
+                    "text" to text,
+                    "done" to done,
+                    "createdBy" to "system",
+                    "createdAt" to ts
+                )
+            )
+        }
+    }
+
+    /**
+     * When the partner opens Daily Notes and sees a note created by the other person,
+     * automatically tick & strike it through so the sender knows it was seen—while
+     * looking like a normal completed task to anyone else.
+     */
+    private fun markPartnerNotesAsSeen() {
+        val pairId = prefs.pairId ?: return
+        val myDeviceId = prefs.getOrCreateDeviceId()
+        val notesRef = db.collection("pairs").document(pairId).collection("notes")
+
+        allNotes.forEach { note ->
+            if (!note.done && note.createdBy.isNotEmpty() && note.createdBy != "system" && note.createdBy != myDeviceId) {
+                note.done = true
+                notesRef.document(note.id).update("done", true)
+            }
         }
     }
 
@@ -216,6 +377,7 @@ class MainActivity : AppCompatActivity() {
             .setMessage("Sync ID: ${prefs.pairId ?: "None"}\nBackground audio: Active")
             .setPositiveButton("Close", null)
             .setNeutralButton("Reset Sync") { _, _ ->
+                notesListener?.remove()
                 prefs.clearPairing()
                 recreate()
             }
@@ -223,16 +385,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     // -------------------------------------------------------------------------
-    // 3. SILENT PING ON APP OPEN
+    // 3. SILENT PING ON APP OPEN + 20s BOTTOM-RIGHT TIMER PILL
     // -------------------------------------------------------------------------
 
     private fun sendOpenPingIfCooldownElapsed() {
         val now = System.currentTimeMillis()
-        if (now - prefs.lastPingMs < PING_COOLDOWN_MS) return
+        if (now - prefs.lastPingMs < PING_COOLDOWN_MS) {
+            startCooldownCountdownIfNeeded()
+            return
+        }
 
         val pairId = prefs.pairId ?: return
         val deviceId = prefs.getOrCreateDeviceId()
         prefs.lastPingMs = now
+        startCooldownCountdownIfNeeded()
 
         Thread {
             try {
@@ -250,10 +416,32 @@ class MainActivity : AppCompatActivity() {
                 }.toString()
 
                 OutputStreamWriter(conn.outputStream).use { it.write(body) }
-                conn.responseCode // trigger request
+                conn.responseCode
                 conn.disconnect()
             } catch (_: Exception) {
                 // Fail silently so nothing ever appears on screen
+            }
+        }.start()
+    }
+
+    private fun startCooldownCountdownIfNeeded() {
+        cooldownTimer?.cancel()
+        val elapsed = System.currentTimeMillis() - prefs.lastPingMs
+        val remainingMs = PING_COOLDOWN_MS - elapsed
+        if (remainingMs <= 0L) {
+            binding.tvCooldownTimer.visibility = View.GONE
+            return
+        }
+
+        binding.tvCooldownTimer.visibility = View.VISIBLE
+        cooldownTimer = object : CountDownTimer(remainingMs, 1000L) {
+            override fun onTick(millisUntilFinished: Long) {
+                val sec = ((millisUntilFinished + 999L) / 1000L).toInt()
+                binding.tvCooldownTimer.text = "${sec}s"
+            }
+
+            override fun onFinish() {
+                binding.tvCooldownTimer.visibility = View.GONE
             }
         }.start()
     }

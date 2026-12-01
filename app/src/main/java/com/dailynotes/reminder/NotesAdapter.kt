@@ -8,7 +8,8 @@ import com.dailynotes.reminder.databinding.ItemNoteBinding
 
 class NotesAdapter(
     private val items: MutableList<NoteItem>,
-    private val onChanged: () -> Unit
+    private val onToggle: (NoteItem, Boolean) -> Unit,
+    private val onDelete: (NoteItem) -> Unit
 ) : RecyclerView.Adapter<NotesAdapter.NoteViewHolder>() {
 
     inner class NoteViewHolder(val binding: ItemNoteBinding) :
@@ -29,24 +30,35 @@ class NotesAdapter(
             cbDone.setOnCheckedChangeListener(null)
             cbDone.isChecked = item.done
             tvNoteText.text = item.text
+
+            // Visual polish: subtle fade & strikethrough when completed
+            cardNote.alpha = if (item.done) 0.65f else 1.0f
             tvNoteText.paintFlags = if (item.done) {
                 tvNoteText.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
             } else {
                 tvNoteText.paintFlags and Paint.STRIKE_THRU_TEXT_FLAG.inv()
             }
 
+            // Tap anywhere on the card to toggle
+            cardNote.setOnClickListener {
+                cbDone.isChecked = !cbDone.isChecked
+            }
+
             cbDone.setOnCheckedChangeListener { _, isChecked ->
                 item.done = isChecked
-                notifyItemChanged(holder.bindingAdapterPosition)
-                onChanged()
+                val pos = holder.bindingAdapterPosition
+                if (pos != RecyclerView.NO_POSITION) {
+                    notifyItemChanged(pos)
+                }
+                onToggle(item, isChecked)
             }
 
             btnDeleteNote.setOnClickListener {
                 val idx = holder.bindingAdapterPosition
                 if (idx != RecyclerView.NO_POSITION) {
-                    items.removeAt(idx)
+                    val removed = items.removeAt(idx)
                     notifyItemRemoved(idx)
-                    onChanged()
+                    onDelete(removed)
                 }
             }
         }

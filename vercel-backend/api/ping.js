@@ -1,10 +1,33 @@
 const admin = require("firebase-admin");
 
-if (!admin.apps.length) {
-  const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-  admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount),
-  });
+const COOLDOWN_MS = 20 * 1000; // 20-second gap to prevent spam
+
+function getAdmin() {
+  if (!admin.apps.length) {
+    const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
+    if (!raw) {
+      throw new Error("FIREBASE_SERVICE_ACCOUNT env var is missing");
+    }
+
+    let serviceAccount;
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{")) {
+      serviceAccount = JSON.parse(trimmed);
+    } else {
+      // Also support base64-encoded JSON
+      const decoded = Buffer.from(trimmed, "base64").toString("utf8");
+      serviceAccount = JSON.parse(decoded);
+    }
+
+    if (serviceAccount.private_key) {
+      serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, "\n");
+    }
+
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount),
+    });
+  }
+  return admin;
 }
 
 module.exports = async (req, res) => {
@@ -13,17 +36,25 @@ module.exports = async (req, res) => {
   }
 
   try {
+    const firebaseAdmin = getAdmin();
     const { pairId, senderId } = req.body || {};
     if (!pairId || !senderId) {
       return res.status(400).json({ error: "Missing pairId or senderId" });
     }
 
-    const snap = await admin.firestore().collection("pairs").doc(pairId).get();
+    const docRef = firebaseAdmin.firestore().collection("pairs").doc(pairId);
+    const snap = await docRef.get();
     if (!snap.exists) {
       return res.status(404).json({ error: "Pair not found" });
     }
 
     const pair = snap.data();
+    const now = Date.now();
+    if (pair.lastPingAt && now - pair.lastPingAt < COOLDOWN_MS) {
+      const waitSec = Math.ceil((COOLDOWN_MS - (now - pair.lastPingAt)) / 1000);
+      return res.status(200).json({ sent: false, reason: `Cooldown active (${waitSec}s left)` });
+    }
+
     let targetToken = null;
 
     if (pair.deviceAId === senderId) {
@@ -38,11 +69,13 @@ module.exports = async (req, res) => {
       return res.status(200).json({ sent: false, reason: "Partner not linked yet" });
     }
 
-    await admin.messaging().send({
+    await docRef.update({ lastPingAt: now });
+
+    await firebaseAdmin.messaging().send({
       token: targetToken,
       data: {
         type: "missing_you",
-        ts: String(Date.now()),
+        ts: String(now),
       },
       android: {
         priority: "high",
